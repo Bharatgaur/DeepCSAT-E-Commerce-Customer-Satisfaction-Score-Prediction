@@ -195,6 +195,7 @@ def train_model(
     model_path: str = MODEL_PATH,
     test_size: float = 0.20,
     val_size: float  = 0.10,
+    split_idx: tuple = None,
 ) -> tuple:
     """
     Full training pipeline.
@@ -204,17 +205,24 @@ def train_model(
     (model, history, X_test, y_test_int)
     """
     y_int, y_onehot = prepare_labels(y)
-    class_weights   = get_class_weights(y_int)
+    class_weights   = None  # computed from the training split only (below)
 
     # ── Split ─────────────────────────────────────────────────────────────
-    X_temp, X_test, y_temp, y_test = train_test_split(
-        X, y_onehot, test_size=test_size, random_state=SEED, stratify=y_int
-    )
-    y_int_temp = y_temp.argmax(axis=1)
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_temp, y_temp, test_size=val_size / (1 - test_size),
-        random_state=SEED, stratify=y_int_temp
-    )
+    if split_idx is not None:
+        tr_i, va_i, te_i = split_idx
+        X_train, y_train = X[tr_i], y_onehot[tr_i]
+        X_val,   y_val   = X[va_i], y_onehot[va_i]
+        X_test,  y_test  = X[te_i], y_onehot[te_i]
+    else:
+        X_temp, X_test, y_temp, y_test = train_test_split(
+            X, y_onehot, test_size=test_size, random_state=SEED, stratify=y_int
+        )
+        y_int_temp = y_temp.argmax(axis=1)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_temp, y_temp, test_size=val_size / (1 - test_size),
+            random_state=SEED, stratify=y_int_temp
+        )
+    class_weights = get_class_weights(y_train.argmax(axis=1))
 
     print(f"\n[MODEL] Train : {X_train.shape[0]:,}")
     print(f"[MODEL] Val   : {X_val.shape[0]:,}")

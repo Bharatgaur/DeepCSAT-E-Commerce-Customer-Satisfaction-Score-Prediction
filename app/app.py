@@ -29,6 +29,7 @@ with open(os.path.join(MODEL_DIR, "scaler.pkl"),         "rb") as f: scaler     
 with open(os.path.join(MODEL_DIR, "tfidf_vectorizer.pkl"),"rb") as f: vectorizer = pickle.load(f)
 with open(os.path.join(MODEL_DIR, "meta.pkl"),            "rb") as f: meta       = pickle.load(f)
 
+with open(os.path.join(MODEL_DIR, "agent_stats.pkl"), "rb") as f: agent_stats = pickle.load(f)
 print(f"[APP] Model loaded | Input dim: {meta['input_dim']}")
 
 # ── Import pipeline helpers ────────────────────────────────────────────────
@@ -44,7 +45,9 @@ def preprocess_single(data: dict) -> np.ndarray:
     df = pd.DataFrame([data])
 
     # ── Datetime engineering ─────────────────────────────────────────────
-    from preprocessing import _safe_parse
+    def _safe_parse(series):
+        # ISO strings (YYYY-MM-DD HH:MM) are unambiguous; dayfirst=True would swap day and month
+        return pd.to_datetime(series, errors="coerce")
     df["Issue_reported at"]    = _safe_parse(pd.Series([data.get("Issue_reported at","2023-08-01 10:00")]))
     df["issue_responded"]      = _safe_parse(pd.Series([data.get("issue_responded","2023-08-01 10:15")]))
     df["Survey_response_Date"] = _safe_parse(pd.Series([data.get("Survey_response_Date","2023-08-02")]))
@@ -59,17 +62,22 @@ def preprocess_single(data: dict) -> np.ndarray:
     df["survey_lag_days"] = (
         (df["Survey_response_Date"] - df["Issue_reported at"]).dt.days
     ).clip(0, 60).fillna(1)
-    df["Item_price"]              = float(data.get("Item_price", 979))
+    # RESPONSE_TIME_OVERRIDE: use the value from the request when it is given
+    if data.get("response_time_mins") is not None:
+        df["response_time_mins"] = float(min(max(float(data["response_time_mins"]), 0), 1440))
+    df["Item_price"]              = float(data.get("Item_price", agent_stats["price_median"]))
     df["connected_handling_time"] = float(data.get("connected_handling_time", 427))
-    df["CSAT Score"]              = 3   # dummy for agent stats
-
-    # ── Agent aggregation (use global mean proxy) ────────────────────────
-    df["agent_name_mean_csat"]  = 4.24
-    df["supervisor_mean_csat"]  = 4.24
-    df["manager_mean_csat"]     = 4.24
-    df["agent_ticket_count"]    = 100
-    df["response_time_bucket"]  = min(3, int(df["response_time_mins"].iloc[0] / 20))
-    df["price_bucket"]          = 1
+    # Agent statistics come from the TRAINING data only (models/agent_stats.pkl).
+    # Unknown or missing names fall back to the global training mean and a count of 0.
+    gm = agent_stats["global_mean"]
+    for col, new in [("Agent_name", "agent_name_mean_csat"),
+                     ("Supervisor", "supervisor_mean_csat"),
+                     ("Manager", "manager_mean_csat")]:
+        df[new] = agent_stats["maps"][col].get(str(data.get(col, "")), gm)
+    df["agent_ticket_count"]   = agent_stats["counts"].get(str(data.get("Agent_name", "")), 0)
+    # same bins as training: (-1,5], (5,15], (15,60], (60,1441]
+    df["response_time_bucket"] = int(np.searchsorted([5, 15, 60], float(df["response_time_mins"].iloc[0]), side="left"))
+    df["price_bucket"]         = int(np.digitize([float(df["Item_price"].iloc[0])], agent_stats["price_cuts"])[0])
 
     # ── Encode categoricals ──────────────────────────────────────────────
     for col in CATEGORICAL_COLS:
@@ -95,8 +103,7 @@ def preprocess_single(data: dict) -> np.ndarray:
 
     # ── NLP features ────────────────────────────────────────────────────
     remark   = pd.Series([str(data.get("Customer Remarks", "no remarks"))])
-    proc     = remark.apply(lambda t: t.lower())
-    proc     = proc.apply(lambda t: re.sub(r"[^a-z\s]", " ", t))
+    proc     = preprocess_text_series(remark.str.strip().str.lower())
     tfidf_m  = transform_tfidf(proc, vectorizer)
     sent_df  = compute_sentiment(remark)
     X_nlp    = np.hstack([tfidf_m, sent_df.values]).astype(np.float32)
