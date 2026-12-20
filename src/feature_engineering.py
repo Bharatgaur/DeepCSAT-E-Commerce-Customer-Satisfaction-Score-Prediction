@@ -44,7 +44,7 @@ AGENT_AGG_COLS = ["Agent_name", "Supervisor", "Manager"]
 # 1. AGENT PERFORMANCE FEATURES
 # ---------------------------------------------------------------------------
 
-def compute_agent_features(df: pd.DataFrame) -> pd.DataFrame:
+def _compute_agent_features_LEAKY_DO_NOT_USE(df: pd.DataFrame) -> pd.DataFrame:
     """
     Compute historical mean CSAT per agent / supervisor / manager
     and the agent's ticket volume (proxy for experience).
@@ -186,21 +186,82 @@ def build_feature_matrix(df: pd.DataFrame) -> np.ndarray:
 # 7. PIPELINE WRAPPER
 # ---------------------------------------------------------------------------
 
+def fit_agent_stats(df_train: pd.DataFrame) -> dict:
+    """Statistics learned from the TRAINING rows only (no validation/test rows)."""
+    stats = {
+        "global_mean": float(df_train["CSAT Score"].mean()),
+        "maps": {c: df_train.groupby(c)["CSAT Score"].mean().to_dict() for c in AGENT_AGG_COLS},
+        "counts": df_train.groupby("Agent_name")["CSAT Score"].count().to_dict(),
+    }
+    price = df_train["Item_price"]
+    stats["price_median"] = float(price.median())
+    stats["price_cuts"] = [float(x) for x in price.fillna(stats["price_median"]).quantile([0.25, 0.5, 0.75])]
+    return stats
+
+
+def _agent_col_names() -> dict:
+    return {c: f"{c.lower().replace(' ', '_')}_mean_csat" for c in AGENT_AGG_COLS}
+
+
+def add_agent_features_oof(df: pd.DataFrame, stats: dict, n_splits: int = 5, seed: int = 42) -> pd.DataFrame:
+    """Training rows: agent/supervisor/manager mean CSAT from OTHER folds only,
+    so a row's own score never enters its own feature."""
+    from sklearn.model_selection import KFold
+    df = df.reset_index(drop=True).copy()
+    names = _agent_col_names()
+    for new in names.values():
+        df[new] = np.nan
+    for tr, va in KFold(n_splits=n_splits, shuffle=True, random_state=seed).split(df):
+        sub = df.iloc[tr]
+        gm = float(sub["CSAT Score"].mean())
+        for col, new in names.items():
+            m = sub.groupby(col)["CSAT Score"].mean()
+            df.loc[va, new] = df.iloc[va][col].map(m).fillna(gm).values
+    df["agent_ticket_count"] = df["Agent_name"].map(stats["counts"]).fillna(0)
+    return df
+
+
+def apply_agent_features(df: pd.DataFrame, stats: dict) -> pd.DataFrame:
+    """Validation / test / serving rows: use means learned on the training split."""
+    df = df.reset_index(drop=True).copy()
+    gm = stats["global_mean"]
+    for col, new in _agent_col_names().items():
+        df[new] = df[col].map(stats["maps"][col]).fillna(gm)
+    df["agent_ticket_count"] = df["Agent_name"].map(stats["counts"]).fillna(0)
+    return df
+
+
+def bin_item_price_fixed(df: pd.DataFrame, stats: dict) -> pd.DataFrame:
+    """Price bucket with cut points learned on the training split."""
+    df = df.copy()
+    price = df["Item_price"].fillna(stats["price_median"])
+    df["Item_price"] = price
+    df["price_bucket"] = np.digitize(price.values, stats["price_cuts"]).astype(int)
+    return df
+
+
 def run_feature_engineering(
     df: pd.DataFrame,
     encoders: dict = None,
     scaler: StandardScaler = None,
-    fit: bool = True
+    fit: bool = True,
+    agent_stats: dict = None,
 ) -> tuple:
-    """Full feature engineering pipeline. Returns (X, df_processed, encoders, scaler)."""
-    df = compute_agent_features(df)
+    """Feature engineering. fit=True must be called on the TRAINING rows only;
+    other splits use fit=False with the returned encoders, scaler and agent_stats.
+    Returns (X, df_processed, encoders, scaler, agent_stats)."""
+    if fit:
+        agent_stats = fit_agent_stats(df)
+        df = add_agent_features_oof(df, agent_stats)
+    else:
+        df = apply_agent_features(df, agent_stats)
     df = bin_response_time(df)
-    df = bin_item_price(df)
+    df = bin_item_price_fixed(df, agent_stats)
     df, encoders = encode_categoricals(df, encoders=encoders, fit=fit)
     df, scaler   = scale_numerics(df, scaler=scaler, fit=fit)
     X            = build_feature_matrix(df)
     print(f"[INFO] Structured feature matrix shape: {X.shape}")
-    return X, df, encoders, scaler
+    return X, df, encoders, scaler, agent_stats
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +295,7 @@ if __name__ == "__main__":
     df_raw    = load_data(DATA_PATH)
     df_clean  = clean_data(df_raw)
 
-    X, df_fe, encoders, scaler = run_feature_engineering(df_clean, fit=True)
+    X, df_fe, encoders, scaler, _ = run_feature_engineering(df_clean, fit=True)
     print(f"X shape: {X.shape}")
     print(f"Features: {get_feature_columns()}")
     save_artefacts(encoders, scaler)

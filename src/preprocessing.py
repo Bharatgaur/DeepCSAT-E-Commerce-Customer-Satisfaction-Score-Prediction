@@ -114,11 +114,11 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
     for col in ["Item_price", "connected_handling_time",
                 "response_time_mins", "survey_lag_days"]:
         median_val = df[col].median()
-        df[col].fillna(median_val, inplace=True)
+        df[col] = df[col].fillna(median_val)
 
     # ── 3i. Fill categorical NaNs ─────────────────────────────────────────
     for col in ["Customer_City", "Product_category"]:
-        df[col].fillna("Unknown", inplace=True)
+        df[col] = df[col].fillna("Unknown")
 
     print(f"[INFO] After cleaning: {df.shape[0]:,} rows x {df.shape[1]} columns")
     print(f"[INFO] Remaining NaNs:\n{df.isnull().sum()[df.isnull().sum() > 0]}")
