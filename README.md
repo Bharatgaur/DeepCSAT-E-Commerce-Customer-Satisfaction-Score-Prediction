@@ -1,388 +1,146 @@
-# DeepCSAT: E-Commerce Customer Satisfaction Score Prediction
+# DeepCSAT: Predicting E-Commerce Customer Satisfaction (CSAT) Scores
 
-> **AlmaBetter Capstone Project 4 — Deep Learning**
-> Predicting Customer Satisfaction (CSAT) scores using an Artificial Neural Network (ANN), built on structured interaction data and NLP-derived features from customer feedback text.
+A Keras/TensorFlow project that predicts a 1 to 5 customer satisfaction score from structured support-ticket fields and the customer's free-text remarks, with a small Flask app for serving.
 
----
+> **Read this first (scope and honesty note)**
+> - The model is **weak**. On the held-out test set it reaches **53.7% accuracy and 0.27 macro F1**. Always predicting "5" scores 69.4% accuracy, so by accuracy alone it does not beat that baseline. CSAT 2, 3 and 4 are barely recognised.
+> - Earlier versions of this repo computed agent-level mean CSAT on the full data (including test rows) and fitted scalers, encoders and TF-IDF before the split. That inflated accuracy to 62.5%. This is fixed (see [Issues found and fixed](#issues-found-and-fixed)).
+> - `Customer Remarks` and `survey_lag_days` exist only **after** the customer answers the survey. This model is therefore a post-survey analysis tool, **not** an early-warning predictor that runs before the survey.
+> - The raw CSV is not in the repo. The pipeline falls back to `data/cleaned_data.csv`.
+> - `DeepCSAT_Capstone_Notebook.ipynb` is a legacy exploration notebook with the old leaky code and no saved outputs. Do not quote numbers from it.
 
-## Project Details
+## 1. Dataset
 
-| Field | Details |
-|-------|---------|
-| **Capstone Project** | Capstone Project 4 — Deep Learning |
-| **Project Title** | DeepCSAT: Customer Satisfaction Prediction |
-| **Project Folder Name** | `deepcsat_ecommerce_prediction` |
-| **Conda Environment Name** | `deepcsat_dl` |
-| **Python Version** | Python 3.10 |
-| **Environment Manager** | Anaconda (Conda) |
-| **IDE** | Visual Studio Code (launched via Anaconda) |
+`data/cleaned_data.csv`: 85,907 rows, 26 columns, one month of support tickets from an e-commerce platform. The original raw file (`eCommerce_Customer_support_data.csv`) is not included; check its licence before reuse.
 
-### Environment Setup
+| Group | Columns used by the model |
+|---|---|
+| Categorical (label-encoded) | `channel_name`, `category`, `Sub-category`, `Tenure Bucket`, `Agent Shift` |
+| Numeric (standard-scaled) | `response_time_mins`, `survey_lag_days`, `report_hour`, `report_day`, `report_weekday`, `report_month` |
+| Agent statistics | mean CSAT of the agent, supervisor and manager (from training rows only), agent ticket count |
+| Buckets | `response_time_bucket` (bins 5, 15, 60 min), `price_bucket` (quartiles of `Item_price`, learned on training rows) |
+| Text | `Customer Remarks`: 300 TF-IDF features plus 2 TextBlob sentiment scores (302 in total) |
 
-```bash
-# Create the Conda environment
-conda create -n deepcsat_dl python=3.10
+The input vector has **319 features** (17 structured + 302 text).
 
-# Activate the environment
-conda activate deepcsat_dl
+Target distribution: CSAT 1: 13.1%, 2: 1.5%, 3: 3.0%, 4: 13.1%, **5: 69.4%**.
 
-# Install dependencies
-pip install -r requirements.txt
-```
+Data notes: `Item_price` is missing in 80% of rows (68,701 of 85,907). The pipeline fills it with the training median. Missing `Customer Remarks` are replaced by the text "no remarks".
 
-> **Note:** This project uses Anaconda as the environment manager. Visual Studio Code should be launched after activating the `deepcsat_dl` Conda environment in the terminal, or from within Anaconda Navigator, to ensure the correct Python interpreter (`python=3.10`) is used.
+## 2. Pipeline
 
----
+`python src/train_pipeline.py` runs these steps:
 
-## Table of Contents
+1. Load `data/eCommerce_Customer_support_data.csv` if present, otherwise `data/cleaned_data.csv`.
+2. **Split first**: 70% train, 10% validation, 20% test, stratified by CSAT score (seed 42).
+3. Fit label encoders, the scaler and agent statistics on the **training rows only**; apply them to validation and test. Agent/supervisor/manager mean CSAT for training rows is computed out-of-fold (5 folds), so a row's own score never enters its own feature. Unseen agents get the global training mean.
+4. Fit the TF-IDF vectoriser on training remarks only.
+5. Train the ANN (Dense 512, 256, 128, 64 with batch norm, dropout, L2; Adam; class-weighted loss with weights computed from the training split; early stopping and learning-rate reduction).
+6. Evaluate on the test set and save the model, encoders, scaler, vectoriser, agent statistics, plots and `results/metrics.json`.
 
-1. [Project Description](#project-description)
-2. [Project Background](#project-background)
-3. [Dataset Overview](#dataset-overview)
-4. [Project Architecture](#project-architecture)
-5. [Methodology](#methodology)
-6. [Model Architecture](#model-architecture)
-7. [Results and Evaluation](#results-and-evaluation)
-8. [How to Run](#how-to-run)
-9. [Local Deployment](#local-deployment)
-10. [Business Insights and Recommendations](#business-insights-and-recommendations)
-11. [Real-World Challenges](#real-world-challenges)
-12. [Future Improvements](#future-improvements)
-13. [Requirements](#requirements)
+## 3. Measured results
 
----
+Test set: 17,182 rows (same split in every row of the table), run on Google Colab. Full log: `results/train_run.log`, metrics: `results/metrics.json`, library versions: `results/versions.txt`.
 
-## Project Description
+| Version | Accuracy | Weighted F1 | Macro F1 |
+|---|---|---|---|
+| Always predict "5" (baseline) | 0.694 | n/a | n/a |
+| Original code (leaky agent means, fit before split) | 0.6251 | 0.6118 | 0.2696 |
+| Original code with the three agent-mean features removed | 0.4373 | 0.5058 | 0.2748 |
+| **Current code (train-only statistics)** | **0.5373** | **0.5676** | **0.2687** |
 
-### Overview
+The first two rows were measured on Colab during the audit with the original code (commit 99d64ce); their logs were not saved in the repo.
 
-This project focuses on predicting Customer Satisfaction (CSAT) scores using Deep Learning Artificial Neural Networks (ANN). In the context of e-commerce, understanding customer satisfaction through their interactions and feedback is crucial for enhancing service quality, customer retention, and overall business growth. By leveraging advanced neural network models, this project accurately forecasts CSAT scores based on a wide range of interaction-related features, providing actionable insights for service improvement.
+Per-class results of the current model:
 
-### Project Background
+| Class | Precision | Recall | F1 | Test rows |
+|---|---|---|---|---|
+| CSAT 1 | 0.53 | 0.24 | 0.33 | 2,246 |
+| CSAT 2 | 0.04 | 0.05 | 0.05 | 256 |
+| CSAT 3 | 0.05 | 0.12 | 0.07 | 512 |
+| CSAT 4 | 0.14 | 0.25 | 0.18 | 2,244 |
+| CSAT 5 | 0.77 | 0.68 | 0.72 | 11,924 |
 
-Customer satisfaction in the e-commerce sector is a pivotal metric that influences loyalty, repeat business, and word-of-mouth marketing. Traditionally, companies have relied on direct surveys to gauge customer satisfaction, which can be time-consuming and may not always capture the full spectrum of customer experiences. With the advent of deep learning, it is now possible to predict customer satisfaction scores in near real-time, offering a granular view of service performance and identifying areas for immediate improvement.
+How to read this:
+- Agent history carries real signal: removing it drops accuracy from 0.54 to 0.44. Only part of the earlier 0.63 was genuine; the rest came from the leak.
+- Macro F1 is about 0.27 in all three versions, so the rare classes are not learned. Training stopped after 9 epochs and the best epoch was the first one.
+- Class weighting lowers accuracy on purpose (more attention on rare classes), which is why accuracy is below the "always 5" baseline.
+- One run on one split with a fixed seed. No cross-validation and no confidence intervals.
 
----
-
-## Dataset Overview
-
-The dataset captures customer satisfaction scores over a one-month period on an e-commerce platform named "Shopzilla." It consists of the following features:
-
-| Column | Type | Description |
-|--------|------|--------------|
-| Unique id | integer | Unique identifier for each record |
-| Channel name | string | Name of the customer service channel |
-| Category | string | Category of the interaction |
-| Sub-category | string | Sub-category of the interaction |
-| Customer Remarks | string | Feedback provided by the customer |
-| Order id | integer | Identifier for the order associated with the interaction |
-| Order date time | datetime | Date and time of the order |
-| Issue reported at | datetime | Timestamp when the issue was reported |
-| Issue responded | datetime | Timestamp when the issue was responded to |
-| Survey response date | datetime | Date of the customer survey response |
-| Customer city | string | City of the customer |
-| Product category | string | Category of the product |
-| Item price | float | Price of the item |
-| Connected handling time | float | Time taken to handle the interaction |
-| Agent name | string | Name of the customer service agent |
-| Supervisor | string | Name of the supervisor |
-| Manager | string | Name of the manager |
-| Tenure Bucket | string | Bucket categorizing agent tenure |
-| Agent Shift | string | Shift timing of the agent |
-| CSAT Score | integer | Customer Satisfaction (CSAT) score, target variable (1-5) |
-
-The cleaned and feature-engineered dataset (`data/cleaned_data.csv`) contains 85,907 records across 26 columns after preprocessing.
-
----
-
-## Project Goal
-
-The primary goal of this project is to develop a deep learning model that can accurately predict CSAT scores based on customer interactions and feedback, giving e-commerce businesses a tool to monitor and enhance customer satisfaction in real time.
-
-### Specific Objectives
-
-- **Data Preparation:** Clean and preprocess the dataset to ensure it is suitable for training a deep learning model.
-- **Feature Engineering:** Identify and engineer features from the dataset that are most predictive of CSAT scores.
-- **Model Development:** Design and train a deep learning ANN model to predict CSAT scores.
-- **Evaluation:** Assess the model's performance using appropriate metrics and validate its predictive accuracy.
-- **Insight Generation:** Analyze the model's predictions to identify trends, patterns, and areas for service improvement.
-- **Local Deployment:** Deploy the model on a local system to provide ongoing predictions and insights into customer satisfaction.
-
----
-
-## Project Architecture
-
-```
-deepcsat_ecommerce_prediction/
-│
-├── data/
-│   └── cleaned_data.csv              # Cleaned and feature-engineered dataset
-│
-├── src/
-│   ├── preprocessing.py              # Data loading, cleaning, datetime parsing
-│   ├── feature_engineering.py        # Encoding, scaling, agent aggregation features
-│   ├── nlp_processing.py             # Text cleaning, TF-IDF, sentiment scoring
-│   ├── model.py                      # ANN architecture, training, evaluation
-│   └── train_pipeline.py             # End-to-end orchestration script
-│
-├── app/
-│   └── app.py                        # Flask app for local deployment
-│
-├── models/
-│   ├── csat_ann_model.keras          # Trained ANN model
-│   ├── encoders.pkl                  # Fitted LabelEncoders
-│   ├── scaler.pkl                    # Fitted StandardScaler
-│   ├── tfidf_vectorizer.pkl          # Fitted TF-IDF vectorizer
-│   └── meta.pkl                      # Feature dimension metadata
-│
-├── visuals/
-│   ├── csat_distribution.png
-│   ├── channel_category_analysis.png
-│   ├── response_time_vs_csat.png
-│   ├── agent_performance.png
-│   ├── feature_importance.png
-│   ├── confusion_matrix.png
-│   └── training_history.png
-│
-├── DeepCSAT_Capstone_Notebook.ipynb   # Full EDA, reasoning, and modeling notebook
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Methodology
-
-### 1. Data Preprocessing (`src/preprocessing.py`)
-
-- Removal of exact duplicate rows.
-- Parsing of all datetime columns (`Issue_reported at`, `issue_responded`, `Survey_response_Date`) with error coercion.
-- Derivation of temporal features from the issue-reported timestamp: hour, day, weekday, and month.
-- Computation of `response_time_mins` (time elapsed between issue reported and issue responded), clipped to a realistic 0-1440 minute range.
-- Computation of `survey_lag_days` (days between issue report and survey response), clipped to 0-60 days.
-- Text normalization of `Customer Remarks` (lower-casing, whitespace stripping, missing-value fill).
-- Median imputation for numeric fields (`Item_price`, `connected_handling_time`, `response_time_mins`, `survey_lag_days`).
-- Categorical imputation with an explicit "Unknown" label for `Customer_City` and `Product_category`.
-
-### 2. Feature Engineering (`src/feature_engineering.py`)
-
-- **Agent performance features:** historical mean CSAT score per agent, supervisor, and manager, plus agent ticket volume as a proxy for experience.
-- **Response-time bucketing:** an ordinal feature (Fast / Normal / Slow / Very Slow) derived from response time in minutes.
-- **Price bucketing:** quartile-based binning of item price.
-- **Categorical encoding:** label encoding applied to channel name, category, sub-category, tenure bucket, and agent shift.
-- **Numeric scaling:** standardization (zero mean, unit variance) applied to all numeric features prior to model input.
-
-### 3. NLP Processing (`src/nlp_processing.py`)
-
-- **Text cleaning:** lower-casing, URL removal, punctuation and digit stripping, whitespace collapsing.
-- **Tokenization and lemmatization:** stopword removal using a built-in stopword list, with rule-based suffix-stripping lemmatization (NLTK's WordNetLemmatizer is used automatically when available).
-- **Sentiment scoring:** polarity and subjectivity scores computed via TextBlob.
-- **TF-IDF vectorization:** up to 300 unigram and bigram features extracted from customer remarks (`min_df=2`, sublinear term frequency scaling).
-
-### 4. Feature Combination
-
-The final model input combines 17 structured features (numeric, encoded categorical, and agent-aggregation features) with 302 NLP-derived features (300 TF-IDF terms plus 2 sentiment scores), producing a 319-dimensional feature vector per record.
-
----
-
-## Model Architecture
-
-The CSAT prediction task is framed as a 5-class classification problem (CSAT scores 1 through 5). The model is a fully connected ANN built in Keras/TensorFlow:
-
-```
-Input (319 features)
-   → BatchNormalization
-   → Dense(512) → BatchNorm → ReLU → Dropout(0.40)
-   → Dense(256) → BatchNorm → ReLU → Dropout(0.30)
-   → Dense(128) → BatchNorm → ReLU → Dropout(0.20)
-   → Dense(64)  → ReLU
-   → Dense(5, activation="softmax")
-```
-
-**Design choices:**
-
-- **L2 regularization** (1e-4) on the first three dense blocks to reduce overfitting.
-- **Batch normalization** after each dense layer for training stability and faster convergence.
-- **Progressive dropout** (0.40 → 0.30 → 0.20) to regularize earlier, wider layers more aggressively.
-- **Class weighting** (`compute_class_weight="balanced"`) to address the class imbalance typical of CSAT distributions, where high scores (4-5) dominate.
-- **Callbacks:** early stopping on validation loss (patience = 8, restoring best weights), model checkpointing on best validation accuracy, and learning-rate reduction on plateau (factor = 0.5, patience = 4).
-- **Optimizer:** Adam with an initial learning rate of 1e-3.
-- **Data split:** 70% train / 10% validation / 20% test, stratified by class to preserve the score distribution across splits.
-
----
-
-## Results and Evaluation
-
-The trained model is evaluated on a held-out test set using:
-
-- **Accuracy**
-- **Weighted F1-score** (accounts for class imbalance)
-- **Macro F1-score** (treats all classes equally)
-- **Confusion matrix** (`visuals/confusion_matrix.png`)
-- **Training/validation loss and accuracy curves** (`visuals/training_history.png`)
-
-Supporting exploratory visuals are provided in the `visuals/` directory, covering the CSAT score distribution, channel and category breakdowns, the relationship between response time and CSAT, and agent-level performance patterns.
-
-For a complete walkthrough including exploratory data analysis, feature-by-feature reasoning, and detailed evaluation output, refer to `DeepCSAT_Capstone_Notebook.ipynb`.
-
----
-
-## How to Run
-
-### Prerequisites
-
-**Step 1: Set up the Conda environment**
+## 4. Serving (Flask app)
 
 ```bash
-conda create -n deepcsat_dl python=3.10
-conda activate deepcsat_dl
+python app/app.py        # http://localhost:5000  (development server, debug=True)
 ```
 
-**Step 2: Install dependencies**
+Endpoints: `/` (form), `/predict` (POST, JSON), `/health`.
 
 ```bash
-pip install -r requirements.txt
+curl -X POST http://localhost:5000/predict -H "Content-Type: application/json" -d '{
+  "channel_name": "Inbound",
+  "category": "Order Related",
+  "Sub-category": "Installation/demo",
+  "Tenure Bucket": "On Job Training",
+  "Agent Shift": "Morning",
+  "response_time_mins": 15,
+  "Customer Remarks": "Very good service, resolved quickly!"
+}'
 ```
 
-> **IDE Setup:** Open Visual Studio Code after activating the `deepcsat_dl` environment. Select the Conda interpreter via **Ctrl+Shift+P → Python: Select Interpreter**.
+Optional fields: `Agent_name`, `Supervisor`, `Manager` (looked up in the saved training statistics; unknown or missing names fall back to the global mean), `Item_price`, and ISO timestamps `Issue_reported at`, `issue_responded`, `Survey_response_Date` (format `YYYY-MM-DD HH:MM`).
 
-### Running the Training Pipeline
+Serving checks done during the audit (Colab, 20 Dec 2026):
+- 100 training rows were passed through `preprocess_single` and through the training path with the saved artefacts: all 319 features matched (mean absolute difference 0.0). The check script is not included in the repo.
+- Sanity checks: a positive remark is predicted as CSAT 5; a very slow response or a low-scoring agent lowers the probability of 5.
 
-The full pipeline — preprocessing, feature engineering, NLP processing, model training, and evaluation — runs end-to-end from the project root:
+## 5. Issues found and fixed
+
+| Problem in the earlier code | Fix |
+|---|---|
+| Agent/supervisor/manager mean CSAT computed on all rows, including test rows and the row's own score (target leakage) | Training-only statistics; out-of-fold means for training rows |
+| Scaler, encoders and TF-IDF fitted before the train/test split | Split first; fit on training rows only |
+| Flask app used fixed agent values (4.24 and 100) for every request | Real statistics loaded from `models/agent_stats.pkl` |
+| App response-time bucket and price bucket used different rules than training | Same bins and cut points as training |
+| App parsed ISO dates day-first (swapping day and month) | ISO parsing |
+| App ignored `response_time_mins` from the request | Value from the request is used |
+| App text preprocessing differed from training | Same preprocessing function |
+| `fillna(..., inplace=True)` on a column had no effect (80% of `Item_price` stayed empty) | Assignment form (raw-data path; the raw file is not in the repo, so this path is untested) |
+| README claimed consistent serving, "before-survey" prediction and unmeasured business findings | Rewritten with measured results and limitations |
+
+## 6. Known limitations
+
+- Weak model: see section 3. Not suitable for automatic decisions about customers or agents.
+- Text and survey-lag features exist only after the survey, so no pre-survey prediction is possible with this feature set.
+- Single split, single seed, no cross-validation; no hyper-parameter search.
+- Raw data not in the repo; the raw-data cleaning path (`clean_data`) was not re-run. It computes imputation medians on all rows.
+- No ablation of the text features, so their contribution is unmeasured. Statements about response time, sentiment or agent effects are exploratory (`visuals/` EDA plots), not measured effects.
+- `models/csat_ann_model.keras` was saved with Keras 3.15.1 / TensorFlow 2.22 / Python 3.13 (`results/versions.txt`). Other Keras versions may fail to load it; retrain with `python src/train_pipeline.py`.
+- Flask runs the development server with `debug=True` and `host=0.0.0.0`; do not expose it as is.
+- No unit tests, no Docker, no CI.
+- Only `confusion_matrix.png` and `training_history.png` in `visuals/` come from the current model; the other plots are EDA from the original analysis.
+
+## 7. Repository layout
+
+```
+app/app.py                    Flask app (form, /predict, /health)
+src/preprocessing.py          loading and cleaning
+src/feature_engineering.py    structured features, agent statistics, encoders, scaler
+src/nlp_processing.py         text cleaning, TF-IDF, sentiment
+src/model.py                  ANN, training, evaluation
+src/train_pipeline.py         end-to-end training (split first)
+models/                       trained model, encoders, scaler, TF-IDF vectoriser, agent_stats.pkl
+results/                      train_run.log, metrics.json, versions.txt
+visuals/                      EDA plots and current-model plots
+data/cleaned_data.csv         cleaned dataset (22 MB)
+DeepCSAT_Capstone_Notebook.ipynb   legacy exploration notebook (old, leaky modelling cells)
+```
+
+## 8. How to run
 
 ```bash
-python src/train_pipeline.py
+pip install -r requirements.txt     # versions used for the reported results
+python src/train_pipeline.py        # trains and writes models/, results/, visuals/
+python app/app.py                   # serves the model locally
 ```
 
-This script will:
-
-1. Load and clean the raw dataset.
-2. Engineer structured and NLP features.
-3. Train the ANN with early stopping and learning-rate scheduling.
-4. Evaluate the model on the held-out test set.
-5. Save the trained model, encoders, scaler, vectorizer, and evaluation plots.
-
-### Running Individual Modules
-
-Each module in `src/` can also be run independently for testing:
-
-```bash
-python src/preprocessing.py
-python src/feature_engineering.py
-python src/nlp_processing.py
-python src/model.py
-```
-
----
-
-## Local Deployment
-
-A Flask web application is included for serving real-time predictions from the trained model.
-
-### Starting the App
-
-```bash
-python app/app.py
-```
-
-The app starts on `http://localhost:5000` and exposes:
-
-- **`/`** — a web form for entering interaction details (channel, category, sub-category, tenure bucket, agent shift, response time, and customer remarks) and viewing the predicted CSAT score with class probabilities.
-- **`/predict`** (POST) — a JSON API endpoint that accepts the same fields and returns the predicted CSAT score, confidence, and per-class probabilities.
-- **`/health`** (GET) — a health-check endpoint returning model status and input dimensionality.
-
-### Example API Request
-
-```bash
-curl -X POST http://localhost:5000/predict \
-  -H "Content-Type: application/json" \
-  -d '{
-        "channel_name": "Inbound",
-        "category": "Order Related",
-        "Sub-category": "Installation/demo",
-        "Tenure Bucket": "On Job Training",
-        "Agent Shift": "Morning",
-        "response_time_mins": 15,
-        "Customer Remarks": "Very good service, resolved quickly!"
-      }'
-```
-
-At inference time, a single request is passed through the identical preprocessing, feature engineering, and NLP pipeline used during training, ensuring consistency between training-time and serving-time feature representations.
-
----
-
-## Business Insights and Recommendations
-
-### Service Quality
-
-- Response time is a strong driver of satisfaction; interactions resolved quickly are associated with materially higher CSAT scores. Prioritizing faster first-response times, particularly for high-risk categories, is likely to yield measurable CSAT improvement.
-- Sentiment extracted from customer remarks adds meaningful predictive signal beyond structured fields alone, suggesting that monitoring remark sentiment in near real time could serve as an early warning indicator for dissatisfaction.
-
-### Agent and Team Management
-
-- Historical agent-level mean CSAT is one of the most informative features, indicating consistent performance differences across agents. This supports targeted coaching for agents with below-average historical CSAT rather than blanket training programs.
-- Tenure bucket and shift timing both influence outcomes, suggesting that staffing and scheduling decisions can be informed by predicted satisfaction risk during specific shifts.
-
-### Operational Monitoring
-
-- The trained model can be used to flag predicted low-CSAT interactions before the customer survey is even completed, enabling proactive service recovery (for example, a follow-up call) on high-risk tickets.
-- Category and sub-category patterns in the confusion matrix can highlight specific interaction types that are systematically harder to satisfy, guiding process-level fixes rather than purely agent-level ones.
-
----
-
-## Real-World Challenges
-
-| Challenge | Impact | Mitigation Applied / Suggested |
-|-----------|--------|---------------------------------|
-| Class imbalance | CSAT scores skew toward 4 and 5 | Balanced class weighting during training |
-| Sparse/missing fields | Item price, handling time, city often missing | Median/categorical imputation |
-| Free-text variability | Customer remarks vary widely in length and quality | TF-IDF with bigram support, sentiment scoring, lemmatization |
-| Data leakage risk | Agent-level aggregates computed from the same data used for prediction | Acceptable for this dataset version, but in production should be computed only from prior, non-overlapping periods |
-| Generalization to new agents/categories | New agents or sub-categories not seen during training | Encoders fall back to a known default class for unseen categories at inference time |
-
----
-
-## Future Improvements
-
-- Replace TF-IDF with contextual text embeddings (for example, sentence transformers) to better capture semantic meaning in customer remarks.
-- Recompute agent, supervisor, and manager aggregate features using only historical data prior to each interaction, to eliminate potential leakage in a production setting.
-- Add SHAP-based explainability to support agent-level and category-level interpretation of individual predictions.
-- Containerize the Flask application with Docker for more portable local or cloud deployment.
-- Build a lightweight monitoring dashboard to track predicted CSAT trends over time by channel, category, and agent.
-
----
-
-## Requirements
-
-```
-tensorflow>=2.15.0
-scikit-learn>=1.3.0
-pandas>=2.0.0
-numpy>=1.24.0
-matplotlib>=3.7.0
-seaborn>=0.12.0
-flask>=3.0.0
-textblob>=0.17.0
-nltk>=3.8.0
-wordcloud>=1.9.0
-imbalanced-learn>=0.11.0
-```
-
----
-
-## Submission Checklist (AlmaBetter Capstone Project 4)
-
-- [x] Source code: preprocessing, feature engineering, NLP processing, model, training pipeline.
-- [x] Trained model artifacts (`models/`).
-- [x] Local deployment (Flask app in `app/`).
-- [x] Exploratory and evaluation visuals (`visuals/`).
-- [x] Capstone notebook with EDA, reasoning paragraphs, and project summary (`DeepCSAT_Capstone_Notebook.ipynb`).
-- [ ] Notebook explanation video (15-25 minutes), to be recorded separately and linked in the submission dashboard.
-- [ ] Google Drive upload with project link and video link submitted via the AlmaBetter submission dashboard.
-- [ ] Google Colab notebook sharing permission set to "Anyone with the link can view."
-
----
-
-## License
-
-This project is for educational and analytical purposes, developed as part of the AlmaBetter Data Science and Machine Learning program.
+The NLP step downloads NLTK data on first use and takes a few minutes on CPU.
